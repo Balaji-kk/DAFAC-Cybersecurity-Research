@@ -1,0 +1,92 @@
+name: AIT-ADS preprocessing
+on:
+  push:
+    paths:
+      - '.github/workflows/preprocess.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preprocess:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install ijson
+      - name: Normalize timestamps and audit stage coverage
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import urllib.request,json,hashlib,pathlib,zipfile,csv,collections,ijson,datetime,math,bisect
+          record=json.load(urllib.request.urlopen("https://zenodo.org/api/records/8263181",timeout=60))
+          for f in record["files"]:
+              if f["key"] not in ("ait_ads.zip","labels.csv"): continue
+              p=pathlib.Path(f["key"])
+              urllib.request.urlretrieve(f["links"]["self"],p)
+              h=hashlib.md5()
+              with p.open("rb") as stream:
+                  for chunk in iter(lambda:stream.read(1048576),b""): h.update(chunk)
+              assert "md5:"+h.hexdigest()==f["checksum"]
+          with open("labels.csv",encoding="utf-8-sig") as f:
+              labels=list(csv.DictReader(f))
+          stages=collections.defaultdict(list)
+          for i,r in enumerate(labels):
+              a,b=float(r["start"]),float(r["end"])
+              assert a<b
+              stages[r["scenario"]].append((a,b,i,r["attack"]))
+          coverage=collections.defaultdict(collections.Counter)
+          report=[]
+          windows=collections.Counter()
+          with zipfile.ZipFile("ait_ads.zip") as z:
+              for name in z.namelist():
+                  if not name.endswith(".json"): continue
+                  scenario,source=pathlib.Path(name).stem.rsplit("_",1)
+                  assert scenario in stages and source in ("wazuh","aminer"),name
+                  stats=collections.Counter()
+                  times=[]
+                  with z.open(name) as f: prefix=f.read(4096).lstrip()
+                  with z.open(name) as f:
+                      rows=ijson.items(f,"item") if prefix.startswith(b"[") else ijson.items(f,"",multiple_values=True)
+                      for row in rows:
+                          stats["records"]+=1
+                          try:
+                              if source=="wazuh":
+                                  dt=datetime.datetime.fromisoformat(row["@timestamp"].replace("Z","+00:00"))
+                                  if dt.tzinfo is None: raise ValueError("naive timestamp")
+                                  t=dt.timestamp()
+                                  decoder=str(row.get("decoder",{}).get("name","")).lower()
+                                  groups=str(row.get("rule",{}).get("groups",[])).lower()
+                                  if "suricata" in decoder or "suricata" in groups or "suricata" in str(row.get("location","")).lower():
+                                      stats["suricata_marked"]+=1
+                              else:
+                                  values=row["LogData"]["DetectionTimestamp"]
+                                  if not isinstance(values,list): values=[values]
+                                  t=max(float(v) for v in values)
+                              if not math.isfinite(t): raise ValueError("nonfinite timestamp")
+                          except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+                              stats["invalid_timestamp"]+=1
+                              continue
+                          times.append(t)
+                          windows[(scenario,source,int(t//60))]+=1
+                  times.sort()
+                  for a,b,i,attack in stages[scenario]:
+                      coverage[i][source]=bisect.bisect_left(times,b)-bisect.bisect_left(times,a)
+                  intervals=sorted((a,b) for a,b,_,_ in stages[scenario])
+                  merged=[]
+                  for a,b in intervals:
+                      if merged and a<=merged[-1][1]: merged[-1][1]=max(b,merged[-1][1])
+                      else: merged.append([a,b])
+                  inside=sum(bisect.bisect_left(times,b)-bisect.bisect_left(times,a) for a,b in merged)
+                  report.append(dict(file=name,scenario=scenario,source=source,stats=dict(stats),valid=len(times),inside_attack_intervals=inside,outside_attack_intervals=len(times)-inside,min_timestamp=min(times,default=None),max_timestamp=max(times,default=None)))
+                  print(name,stats,flush=True)
+          with open("results/minute_counts.csv","w") as f:
+              w=csv.writer(f); w.writerow(["scenario","source","epoch_minute","count"])
+              for k,v in sorted(windows.items()): w.writerow([*k,v])
+          pathlib.Path("results/preprocess_audit.json").write_text(json.dumps({"files":report,"stages":[dict(r,interval_alert_counts=dict(coverage[i])) for i,r in enumerate(labels)],"label_semantics":"Temporal overlap only, not confirmed malicious alert labels","aminer_timestamp":"latest DetectionTimestamp","wazuh_timestamp":"@timestamp"},indent=2))
+          assert report and sum(x["valid"] for x in report)>0
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ait-preprocess-audit
+          path: results/
+          retention-days: 7
