@@ -1,0 +1,93 @@
+name: AIT-ADS baseline pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/baselines.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ait-preprocess-audit
+          run-id: 46804400478
+          github-token: ${{ github.token }}
+          path: input
+      - run: python -m pip install numpy pandas scikit-learn xgboost
+      - name: Fit and evaluate held-out scenarios
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import json, pathlib, numpy as np, pandas as pd
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import roc_auc_score, average_precision_score
+          from xgboost import XGBClassifier
+          audit=json.loads(pathlib.Path("input/preprocess_audit.json").read_text())
+          counts=pd.read_csv("input/minute_counts.csv")
+          datasets=[]
+          for scenario,g in counts.groupby("scenario"):
+              bounds=[x for x in audit["files"] if x["scenario"]==scenario]
+              lo=max(int(x["min_timestamp"]//60)+1 for x in bounds)
+              hi=min(int(x["max_timestamp"]//60)-1 for x in bounds)
+              assert hi>=lo
+              p=g.pivot_table(index="epoch_minute",columns="source",values="count",aggfunc="sum",fill_value=0).reindex(index=range(lo,hi+1),columns=["aminer","wazuh"],fill_value=0).fillna(0)
+              f=pd.DataFrame(index=p.index)
+              for source in p:
+                  for w in (1,5,15,30):
+                      f[source+"_"+str(w)]=np.log1p(p[source].rolling(w,min_periods=1).sum())
+              f=f.iloc[29:].copy()
+              t=(f.index.to_numpy()+1)*60
+              y=np.zeros(len(f),dtype=int)
+              for s in audit["stages"]:
+                  if s["scenario"]==scenario:
+                      y |= ((t>=float(s["start"])) & (t<float(s["end"]))).astype(int)
+              f["y"]=y
+              f["scenario"]=scenario
+              f["decision_epoch"]=t
+              datasets.append(f)
+          data=pd.concat(datasets,ignore_index=True)
+          features=[c for c in data if c not in ("y","scenario","decision_epoch")]
+          scenarios=sorted(data.scenario.unique())
+          results=[]
+          predictions=[]
+          for i,test in enumerate(scenarios):
+              val=scenarios[(i+1)%len(scenarios)]
+              train=data[~data.scenario.isin([test,val])]
+              v=data[data.scenario==val]
+              t=data[data.scenario==test]
+              assert train.y.nunique()==v.y.nunique()==t.y.nunique()==2
+              models={"logistic":make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000,random_state=42)), "xgboost":XGBClassifier(n_estimators=150,max_depth=4,learning_rate=.05,n_jobs=2,random_state=42,eval_metric="logloss")}
+              for name,m in models.items():
+                  m.fit(train[features],train.y)
+                  pv=m.predict_proba(v[features])[:,1]
+                  pt=m.predict_proba(t[features])[:,1]
+                  neg=pv[v.y.to_numpy()==0]
+                  budget=int(.1*len(neg)/60)
+                  sortedneg=np.sort(neg)[::-1]
+                  threshold=float(np.nextafter(sortedneg[min(budget,len(neg)-1)],np.inf))
+                  pred=pt>=threshold
+                  yt=t.y.to_numpy()
+                  fp=int(np.sum(pred & (yt==0)))
+                  tp=int(np.sum(pred & (yt==1)))
+                  row=dict(model=name,test=test,validation=val,minutes=len(t),positive_minutes=int(yt.sum()),auroc=roc_auc_score(yt,pt),average_precision=average_precision_score(yt,pt),threshold=threshold,false_positive_minutes=fp,false_positive_minutes_per_negative_hour=60*fp/int(np.sum(yt==0)),positive_minute_recall=tp/int(yt.sum()))
+                  results.append(row)
+                  predictions.append(pd.DataFrame(dict(model=name,scenario=test,decision_epoch=t.decision_epoch.to_numpy(),label=yt,score=pt,prediction=pred)))
+                  print(row,flush=True)
+          pd.DataFrame(results).to_csv("results/fold_metrics.csv",index=False)
+          pd.concat(predictions).to_csv("results/predictions.csv",index=False)
+          data.groupby("scenario").y.agg(["size","sum"]).to_csv("results/window_inventory.csv")
+          pathlib.Path("results/method.json").write_text(json.dumps(dict(label="attack interval active at minute-end decision time; not malicious alert classification",features=features,split="8 outer held-out scenarios, one rotating validation scenario, six training scenarios",threshold="validation target <=0.1 false positive minutes per negative hour; held-out rate may differ",limitations="Minute-level pilot, no event-level replay or deadline-aware stage recall; short stages may contain no decision minute. Zero-filled gaps within common observed source span assume no alerts; not confirmed availability."),indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ait-baseline-pilot
+          path: results/
+          retention-days: 7
