@@ -1,0 +1,200 @@
+name: SOC-MLD independent methodological replication
+on:
+  push:
+    paths:
+      - '.github/workflows/external-replication.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  external:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - run: python -m pip install numpy pandas scikit-learn
+      - name: Replicate policy on chronological external splits
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import urllib.request,hashlib,zipfile,pathlib,json,re,datetime,io
+          import numpy as np,pandas as pd
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          p=pathlib.Path("external.zip")
+          urllib.request.urlretrieve("https://zenodo.org/records/23116148/files/SOC-MLD-v1.zip?download=1",p)
+          assert hashlib.md5(p.read_bytes()).hexdigest()=="764ca570a35753a90f6ac3046750c716"
+          def timestamp(v):
+              try:
+                  x=float(v)
+                  if x>1e12: x/=1000
+                  if 1e9<x<4e9: return x
+              except (ValueError,TypeError): pass
+              x=pd.Timestamp(v)
+              if x.tzinfo is None: x=x.tz_localize("UTC")
+              return x.timestamp()
+          events=[]
+          stats={}
+          with zipfile.ZipFile(p) as z:
+              def name(s): return next(n for n in z.namelist() if n.endswith("/"+s))
+              labels=pd.read_csv(z.open(name("dataset_labels.csv")))
+              labels["epoch"]=labels.timestamp.map(timestamp)
+              for filename in ("access.log","eve.json"):
+                  good=bad=0
+                  with z.open(name(filename)) as f:
+                      for line in f:
+                          try:
+                              line=line.decode("utf-8",errors="replace")
+                              if filename=="access.log":
+                                  m=re.search(r'\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\]',line)
+                                  if m: t=datetime.datetime.strptime(m.group(1),"%d/%b/%Y:%H:%M:%S %z").timestamp()
+                                  elif line.lstrip().startswith("{"):
+                                      row=json.loads(line)
+                                      t=timestamp(next(row[k] for k in ("timestamp","time_iso8601","time_local","time") if k in row))
+                                  else: raise ValueError("unrecognized HTTP timestamp")
+                                  src=0
+                              else:
+                                  row=json.loads(line)
+                                  typ=row.get("event_type")
+                                  if typ not in ("alert","flow"): continue
+                                  t=timestamp(row["timestamp"])
+                                  src=1 if typ=="alert" else 2
+                              events.append((t,src));good+=1
+                          except (ValueError,TypeError,KeyError,StopIteration,OverflowError): bad+=1
+                  stats[filename]={"parsed":good,"failed":bad}
+          e=np.asarray(events,dtype=float)
+          report={"status":"schema parsed","counts":stats,"source_counts":{str(i):int(np.sum(e[:,1]==i)) for i in range(3)},"raw_labels":len(labels),"label_counts":labels.label.astype(str).value_counts().to_dict(),"timezone_assumption":"Naive timestamps interpreted as UTC; check against archive provenance."}
+          pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
+          assert len(e) and all(x["parsed"]>0 and x["failed"]/(x["parsed"]+x["failed"])<.01 for x in stats.values())
+          assert all(np.any(e[:,1]==i) for i in range(3))
+          # Fixed nonoverlapping 120-second bins. Explicit NORMAL records support
+          # negative proxy labels; unlabeled bins are unknown, not benign.
+          lo=int(np.ceil(max(e[:,0].min(),labels.epoch.min())/120))*120
+          hi=int(np.floor(min(e[:,0].max(),labels.epoch.max())/120))*120
+          assert hi-lo>=1200,"Insufficient overlapping observation span"
+          bins=np.arange(lo,hi,120)
+          lab=labels.copy()
+          lab["bin"]=(lab.epoch//120)*120
+          lab["attack"]=~lab.label.astype(str).str.strip().str.upper().eq("NORMAL")
+          lookup=lab.groupby("bin").attack.max().to_dict()
+          ybin=np.array([int(lookup[b]) if b in lookup else -1 for b in bins])
+          cuts=[0,int(len(bins)*.6),int(len(bins)*.8),len(bins)]
+          parts={}
+          for k,s in enumerate(("train","validation","test")):
+              a,b=cuts[k:k+2]
+              start,end=bins[a],bins[b-1]+120
+              yy=ybin[a:b]
+              parts[s]=(start,end,yy)
+              report[s]={"start":int(start),"end":int(end),"positive_bins":int(sum(yy==1)),"negative_bins":int(sum(yy==0)),"unknown_bins":int(sum(yy==-1))}
+          pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
+          if any(not (np.any(v[2]==0) and np.any(v[2]==1)) for v in parts.values()):
+              report["status"]="blocked: chronological split lacks explicit positive or negative proxy bins"
+              pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
+              print(report["status"]); exit()
+          conditions=[(0,0,0),(5,.1,0),(15,.3,0),(5,.1,30),(15,.3,60)]
+          seeds=[42,123,456,789,2026]
+          policies=["immediate","fixed_wait","fresh_immediate","adaptive_no_fresh_wait","adaptive"]
+          deadlines=[30,60,120]
+          budgets=[.1,.5,1.0]
+          def replay(part,c,seed):
+              start,end,yy=parts[part]
+              d,l,o=c
+              rng=np.random.default_rng(seed)
+              v=e[(e[:,0]>=start)&(e[:,0]<end)]
+              src=v[:,1].astype(int)
+              delay=rng.exponential(d*60*np.where(src==1,2.,1.)) if d else np.zeros(len(v))
+              arrival=v[:,0]+delay
+              keep=(rng.random(len(v))>=l)&(arrival<end)
+              if o:
+                  j=int(rng.integers(0,3))
+                  length=min(o*60,(end-start)/2)
+                  a=rng.uniform(start,end-length)
+                  keep &= ~((src==j)&(arrival>=a)&(arrival<a+length))
+              arrival,delay,src=arrival[keep],delay[keep],src[keep]
+              ix=np.argsort(arrival);arrival,delay,src=arrival[ix],delay[ix],src[ix]
+              t=np.arange(start+10,end+1,10)
+              cols=[];extra=[];age=np.zeros(len(t));unknown=np.zeros(len(t),bool)
+              for j in range(3):
+                  a=arrival[src==j];ages=delay[src==j]
+                  right=np.searchsorted(a,t,side="left")
+                  for w in (60,300,900,1800):
+                      left=np.searchsorted(a,t-w,side="left")
+                      cols.append(np.log1p(right-left))
+                  left=np.searchsorted(a,t-300,side="left"); n=right-left
+                  sums=np.r_[0.,np.cumsum(ages)]
+                  mean=np.divide(sums[right]-sums[left],n,out=np.zeros(len(t)),where=n>0)/60
+                  extra.extend([np.log1p(mean),(n==0).astype(float)])
+                  age=np.maximum(age,mean);unknown|=n==0
+              return t,np.column_stack(cols+extra),np.repeat(yy,12),np.where(unknown,np.inf,age)
+          def decide(score,age,q,D,policy):
+              active=score>=q
+              changes=np.diff(np.r_[False,active,False].astype(int))
+              out=[]
+              for a,b in zip(np.flatnonzero(changes==1),np.flatnonzero(changes==-1)):
+                  stop=min(b,a+D//10+1)
+                  if policy in ("immediate","fresh_immediate"): out.append(a)
+                  elif policy=="fixed_wait":
+                      k=a+min(30,D)//10
+                      if k<stop: out.append(k)
+                  else:
+                      ready=age[a:stop]<=2 if policy=="adaptive" else np.zeros(stop-a,bool)
+                      hit=np.flatnonzero((score[a:stop]>=q+(1-q)*.25)|ready)
+                      if hit.size: out.append(a+int(hit[0]))
+              return np.asarray(out,dtype=int)
+          def metrics(y,idx,D):
+              # This is a proxy-window metric, NOT attack-onset/stage recall.
+              yy=y[::12]; bins=idx//12; offsets=(idx%12+1)*10
+              hit=np.unique(bins[(yy[bins]==1)&(offsets<=D)])
+              fp=int(np.sum(y[idx]==0))
+              return dict(positive_windows=int(sum(yy==1)),detected_windows=len(hit),false_alerts=fp,negative_hours=float(sum(yy==0)*120/3600),unknown_alerts=int(sum(y[idx]==-1)),alerts=len(idx))
+          train=[replay("train",c,314159) for c in conditions]
+          X=np.concatenate([f[y>=0] for t,f,y,a in train]);Y=np.concatenate([y[y>=0] for t,f,y,a in train])
+          models={}
+          for kind,k in (("base",12),("fresh",18)):
+              m=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000,random_state=42))
+              m.fit(X[:,:k],Y);models[kind]=(m,k)
+          def scored(part,c,seed):
+              t,f,y,a=replay(part,c,seed)
+              return y,a,{k:m.predict_proba(f[:,:n])[:,1] for k,(m,n) in models.items()}
+          validation=[scored("validation",c,271828) for c in conditions]
+          thresholds={}
+          for policy in policies:
+              kind="base" if policy in ("immediate","fixed_wait") else "fresh"
+              pool=np.concatenate([s[kind] for y,a,s in validation])
+              candidates=np.unique(np.r_[np.quantile(pool,np.linspace(.5,1,31)),np.nextafter(pool.max(),np.inf)])
+              for D in deadlines:
+                  options=[]
+                  for q in candidates:
+                      ms=[metrics(y,decide(s[kind],a,q,D,policy),D) for y,a,s in validation]
+                      rate=sum(m["false_alerts"] for m in ms)/sum(m["negative_hours"] for m in ms)
+                      options.append((sum(m["detected_windows"] for m in ms),-rate,float(q)))
+                  for budget in budgets:
+                      best=max(x for x in options if -x[1]<=budget)
+                      thresholds[policy,D,budget]=(best[-1],-best[1])
+          out=[]
+          for c in conditions:
+              for seed in ([42] if c==(0,0,0) else seeds):
+                  y,a,s=scored("test",c,seed)
+                  for policy in policies:
+                      kind="base" if policy in ("immediate","fixed_wait") else "fresh"
+                      for D in deadlines:
+                          for budget in budgets:
+                              q,vr=thresholds[policy,D,budget]
+                              out.append(dict(policy=policy,deadline_seconds=D,budget=budget,delay_min=c[0],loss=c[1],outage_min=c[2],seed=seed,threshold=q,validation_rate=vr,**metrics(y,decide(s[kind],a,q,D,policy),D)))
+          df=pd.DataFrame(out)
+          df.to_csv("results/external_folds.csv",index=False)
+          g=df.groupby(["policy","deadline_seconds","budget","delay_min","loss","outage_min"])[["positive_windows","detected_windows","false_alerts","negative_hours","unknown_alerts","alerts"]].sum()
+          g["proxy_recall"]=g.detected_windows/g.positive_windows
+          g["proxy_far"]=g.false_alerts/g.negative_hours
+          g.to_csv("results/external_summary.csv")
+          report["status"]="completed external methodological replication"
+          report["limitations"]="Single short scripted range; chronological split, retrained models, proxy 120-second bins from raw label timestamps; no attack onset or independent stages; mixed bins positive, unlabeled bins unknown; 10-second causal decisions, 30-second fixed wait, different deadlines/budgets from AIT-ADS; simulations not measured delays; no statistical independence across seeds. Outages capped at half split duration."
+          pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
+          print(report["status"])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soc-mld-external-replication
+          path: results/
+          retention-days: 14
