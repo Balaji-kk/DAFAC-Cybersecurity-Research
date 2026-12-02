@@ -1,0 +1,212 @@
+name: DAFAC robustness and ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/robustness.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ait-preprocess-audit
+          run-id: 46804400478
+          github-token: ${{ github.token }}
+          path: input
+      - run: python -m pip install numpy pandas scikit-learn xgboost
+      - name: Evaluate causal deadline-aware policies
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import json, pathlib, numpy as np, pandas as pd
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import roc_auc_score, average_precision_score
+          from xgboost import XGBClassifier
+          audit=json.loads(pathlib.Path("input/preprocess_audit.json").read_text())
+          counts=pd.read_csv("input/minute_counts.csv")
+          raw={}
+          labels={}
+          for scenario,g in counts.groupby("scenario"):
+              bounds=[x for x in audit["files"] if x["scenario"]==scenario]
+              lo=max(int(x["min_timestamp"]//60)+1 for x in bounds)
+              hi=min(int(x["max_timestamp"]//60)-1 for x in bounds)
+              p=g.pivot_table(index="epoch_minute",columns="source",values="count",aggfunc="sum",fill_value=0).reindex(index=range(lo,hi+1),columns=["aminer","wazuh"],fill_value=0).fillna(0).astype(int)
+              raw[scenario]=p
+              t=(p.index.to_numpy()+1)*60
+              y=np.zeros(len(p),dtype=int)
+              for s in audit["stages"]:
+                  if s["scenario"]==scenario:
+                      y |= ((t>=float(s["start"])) & (t<float(s["end"]))).astype(int)
+              labels[scenario]=y[29:]
+          def replay(p,delay,loss,seed,outage=0):
+              rng=np.random.default_rng(seed)
+              output=np.zeros(p.shape,dtype=np.int64)
+              ages=np.zeros(p.shape,dtype=np.int64)
+              for j,source in enumerate(p):
+                  n=p[source].to_numpy()
+                  kept=rng.binomial(n,1-loss)
+                  if delay==0:
+                      output[:,j]=kept
+                      continue
+                  mean=delay*(1 if source=="wazuh" else 2)
+                  prob=-np.expm1(-1/mean)
+                  remaining=kept.copy()
+                  for k in range(min(len(n),int(np.ceil(12*mean))+1)):
+                      arrived=rng.binomial(remaining,prob)
+                      remaining-=arrived
+                      if k==0: output[:,j]+=arrived
+                      else:
+                          output[k:,j]+=arrived[:-k]
+                          ages[k:,j]+=k*arrived[:-k]
+                      if not remaining.any(): break
+              # Randomly positioned arrival-side outage, independent of labels.
+              if outage:
+                  j=int(rng.integers(0,p.shape[1]))
+                  for start in range(0,len(p),360):
+                      a=start+int(rng.integers(0,max(1,360-outage)))
+                      output[a:a+outage,j]=0
+                      ages[a:a+outage,j]=0
+              arrivals=pd.DataFrame(output,index=p.index,columns=p.columns)
+              features=pd.DataFrame(index=p.index)
+              for s in p:
+                  for w in (1,5,15,30):
+                      features[s+"_"+str(w)]=np.log1p(arrivals[s].rolling(w,min_periods=1).sum())
+              for j,s in enumerate(p):
+                  n=pd.Series(output[:,j],index=p.index).rolling(5,min_periods=1).sum()
+                  a=pd.Series(ages[:,j],index=p.index).rolling(5,min_periods=1).sum()
+                  features[s+"_age"]=np.log1p(a/n.replace(0,np.nan)).fillna(0)
+                  features[s+"_empty"]=(n==0).astype(int)
+              freshness=np.maximum(features["aminer_age"],features["wazuh_age"]).to_numpy()[29:]
+              freshness=np.where((features["aminer_empty"]|features["wazuh_empty"]).to_numpy()[29:],np.inf,freshness)
+              return features.iloc[29:],freshness
+          def decide(score,fresh,threshold,deadline,policy):
+              active=score>=threshold
+              changes=np.diff(np.r_[False,active,False].astype(int))
+              starts=np.flatnonzero(changes==1)
+              ends=np.flatnonzero(changes==-1)
+              chosen=[]
+              for a,b in zip(starts,ends):
+                  last=min(b-1,a+deadline)
+                  if policy in ("immediate","fresh_immediate"): chosen.append(a)
+                  elif policy=="fixed_wait":
+                      k=a+min(5,deadline)
+                      if k<b: chosen.append(k)
+                  else:
+                      for k in range(a,last+1):
+                          high=score[k]>=threshold+(1-threshold)*.25
+                          ready=(fresh[k]<=np.log1p(2)) if policy=="adaptive" else False
+                          if high or ready or k==a+deadline:
+                              chosen.append(k)
+                              break
+              return np.asarray(chosen,dtype=int)
+          def metrics(s,idx,deadline):
+              y=labels[s]
+              t=(raw[s].index.to_numpy()[29:]+1)*60
+              emit=t[idx]
+              fp=int(np.sum(y[idx]==0))
+              delays=[]
+              eligible=0
+              for st in audit["stages"]:
+                  if st["scenario"]!=s: continue
+                  a,b=float(st["start"]),float(st["end"])
+                  if not np.any((t>=a)&(t<b)&(t<=a+deadline*60)): continue
+                  eligible+=1
+                  hits=emit[(emit>=a)&(emit<b)&(emit<=a+deadline*60)]
+                  if hits.size: delays.append((hits.min()-a)/60)
+              return dict(false_alerts=fp,negative_hours=float(np.sum(y==0)/60),eligible_stages=eligible,detected_stages=len(delays),sum_detection_delay=float(sum(delays)),alerts=len(idx))
+          scenarios=sorted(raw)
+          conditions=[(0,0,0),(5,.10,0),(15,.30,0),(5,.10,30),(15,.30,60)]
+          seeds=[42,123,456,789,2026]
+          policies=["immediate","fixed_wait","fresh_immediate","adaptive_no_fresh_wait","adaptive"]
+          cache={}
+          for s in scenarios:
+              for d,l,o in conditions:
+                  for seed in ([42] if d==0 and l==0 and o==0 else seeds):
+                      cache[s,d,l,o,seed]=replay(raw[s],d,l,seed,o)
+          basecols=[c for c in next(iter(cache.values()))[0] if not c.endswith(("_age","_empty"))]
+          allcols=list(next(iter(cache.values()))[0].columns)
+          results=[]
+          for i,test in enumerate(scenarios):
+              val=scenarios[(i+1)%len(scenarios)]
+              tr=[s for s in scenarios if s not in (test,val)]
+              # Training uses only six scenarios and separate simulated seeds.
+              training=[(s,d,l,o,314159) for s in tr for d,l,o in conditions]
+              train_frames=[replay(raw[s],d,l,seed,o)[0] for s,d,l,o,seed in training]
+              X=pd.concat(train_frames)
+              y=np.concatenate([labels[s] for s,d,l,o,seed in training])
+              models={}
+              for kind,cols in (("base",basecols),("fresh",allcols)):
+                  m=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000,random_state=42))
+                  m.fit(X[cols],y)
+                  models[kind]=(m,cols)
+              for d,l,o in conditions:
+                  for deadline in (5,15,30):
+                      for policy in policies:
+                          kind="base" if policy in ("immediate","fixed_wait") else "fresh"
+                          m,cols=models[kind]
+                          # Calibrate on validation only; independent simulation seed.
+                          vf,va=replay(raw[val],d,l,271828,o)
+                          vs=m.predict_proba(vf[cols])[:,1]
+                          candidates=np.unique(np.r_[np.quantile(vs,np.linspace(.80,1,31)),np.nextafter(vs.max(),np.inf)])
+                          feasible=[]
+                          for threshold in candidates:
+                              vm=metrics(val,decide(vs,va,threshold,deadline,policy),deadline)
+                              rate=vm["false_alerts"]/vm["negative_hours"]
+                              feasible.append((vm["detected_stages"],-vm["sum_detection_delay"],-rate,float(threshold)))
+                          for budget in (.05,.1,.2,.5):
+                              chosen=max(x for x in feasible if -x[2]<=budget)
+                              threshold=chosen[-1]
+                              for seed in ([42] if d==0 and l==0 and o==0 else seeds):
+                                  tf,ta=cache[test,d,l,o,seed]
+                                  ts=m.predict_proba(tf[cols])[:,1]
+                                  out=metrics(test,decide(ts,ta,threshold,deadline,policy),deadline)
+                                  results.append(dict(test=test,validation=val,policy=policy,deadline_min=deadline,delay_scale_min=d,loss=l,outage_min=o,seed=seed,budget=budget,validation_rate=-chosen[2],threshold=threshold,**out))
+              print("Completed",test,flush=True)
+          df=pd.DataFrame(results)
+          df.to_csv("results/policy_folds.csv",index=False)
+          summary=df.groupby(["policy","deadline_min","delay_scale_min","loss","outage_min","budget"])[["false_alerts","negative_hours","eligible_stages","detected_stages","sum_detection_delay","alerts"]].sum()
+          summary["stage_recall"]=summary.detected_stages/summary.eligible_stages
+          summary["false_alerts_per_negative_hour"]=summary.false_alerts/summary.negative_hours
+          summary["mean_delay_detected"]=summary.sum_detection_delay/summary.detected_stages
+          summary.to_csv("results/policy_summary.csv")
+          # Pair by scenario; average seeds before resampling scenarios.
+          keys=["deadline_min","delay_scale_min","loss","outage_min","budget"]
+          df["recall"]=df.detected_stages/df.eligible_stages.replace(0,np.nan)
+          df["far"]=df.false_alerts/df.negative_hours
+          paired=df.groupby(keys+["test","policy"])[["recall","far"]].mean().unstack("policy")
+          rng=np.random.default_rng(2026)
+          comparisons=[]
+          for key,g in paired.groupby(level=keys):
+              for comparator in policies:
+                  if comparator=="adaptive": continue
+                  for metric in ("recall","far"):
+                      delta=(g[(metric,"adaptive")]-g[(metric,comparator)]).dropna().to_numpy()
+                      if not len(delta): continue
+                      boot=rng.choice(delta,size=(10000,len(delta)),replace=True).mean(axis=1)
+                      comparisons.append(dict(zip(keys,key),comparator=comparator,metric=metric,n_scenarios=len(delta),mean_difference=float(delta.mean()),ci_low=float(np.quantile(boot,.025)),ci_high=float(np.quantile(boot,.975))))
+          pd.DataFrame(comparisons).to_csv("results/paired_bootstrap.csv",index=False)
+          coverage=[]
+          for st in audit["stages"]:
+              s=st["scenario"]
+              t=(raw[s].index.to_numpy()[29:]+1)*60
+              a,b=float(st["start"]),float(st["end"])
+              for deadline in (5,15,30):
+                  ok=np.any((t>=a)&(t<b)&(t<=a+deadline*60))
+                  reason="eligible" if ok else ("outside_observation" if b<=t[0] or a>t[-1] else "no_eligible_minute_tick")
+                  coverage.append(dict(scenario=s,start=a,end=b,deadline=deadline,eligible=bool(ok),reason=reason))
+          pd.DataFrame(coverage).to_csv("results/stage_coverage.csv",index=False)
+          pathlib.Path("results/method.json").write_text(json.dumps(dict(policies=policies,conditions=conditions,seeds=seeds,deadline=[5,15,30],calibration="Separate held-out validation scenario and independent seed, condition-specific calibration targets 0.05, 0.1, 0.2 and 0.5 false alerts/negative hour; actual test rates may differ",candidate="First threshold crossing in contiguous above-threshold episode; no true attack onset at inference",freshness="Observed age of simulated arrivals using minute-bin event timestamps, empty five-minute source history treated as unknown",stage_metric="Detection during labeled interval and within deadline from onset, only stages with at least one eligible decision tick",limitations="Minute-binned replay, not exact event-level replay. Condition-specific calibration assumes known disruption regime; not deployment-ready. No causal attribution of alerts to attack stage. One alert per contiguous candidate episode; fixed wait cancels if episode ends. Adaptive is a pilot heuristic, not validated full DAFAC. Repeated seeds are not independent scenarios. Outages remove arrivals for one randomly selected source in periodic six-hour blocks; not actual outages. Paired scenario bootstrap intervals are descriptive with only eight scenarios and no multiple-testing correction. Validation budgets are not exact matched test rates."),indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dafac-robustness
+          path: results/
+          retention-days: 7
