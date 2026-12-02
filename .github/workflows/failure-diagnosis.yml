@@ -1,0 +1,322 @@
+name: E18 DAFAC detection failure diagnosis
+on:
+  push:
+    paths:
+      - '.github/workflows/failure-diagnosis.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - run: python -m pip install numpy==2.2.6 pandas==2.2.3 scikit-learn==1.6.1 ijson==3.3.0
+      - name: Semantic features and controlled policy ablation
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import urllib.request,json,hashlib,pathlib,zipfile,csv,collections,ijson,datetime,zlib,time
+          import numpy as np,pandas as pd
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.pipeline import make_pipeline
+          record=json.load(urllib.request.urlopen("https://zenodo.org/api/records/8263181",timeout=60))
+          for f in record["files"]:
+              if f["key"] not in ("ait_ads.zip","labels.csv"): continue
+              p=pathlib.Path(f["key"])
+              urllib.request.urlretrieve(f["links"]["self"],p)
+              h=hashlib.md5()
+              with p.open("rb") as stream:
+                  for chunk in iter(lambda:stream.read(1048576),b""): h.update(chunk)
+              assert "md5:"+h.hexdigest()==f["checksum"]
+          labels=pd.read_csv("labels.csv")
+          raw=collections.defaultdict(list)
+          audit_counts=collections.Counter()
+          with zipfile.ZipFile("ait_ads.zip") as z:
+              for name in z.namelist():
+                  if not name.endswith(".json"): continue
+                  scenario,source=pathlib.Path(name).stem.rsplit("_",1)
+                  with z.open(name) as f: prefix=f.read(4096).lstrip()
+                  with z.open(name) as f:
+                      rows=ijson.items(f,"item") if prefix.startswith(b"[") else ijson.items(f,"",multiple_values=True)
+                      for row in rows:
+                          if source=="wazuh":
+                              t=datetime.datetime.fromisoformat(row["@timestamp"].replace("Z","+00:00")).timestamp()
+                              marker=(str(row.get("decoder",{}).get("name",""))+" "+str(row.get("rule",{}).get("groups",[]))+" "+str(row.get("location",""))).lower()
+                              src=2 if "suricata" in marker else 0
+                          else:
+                              values=row["LogData"]["DetectionTimestamp"]
+                              t=max(float(v) for v in (values if isinstance(values,list) else [values]))
+                              src=1
+                          # Only detector-produced metadata, no raw message text, labels or scenario IDs.
+                          if source=="wazuh":
+                              rule=row.get("rule") or {}
+                              try: severity=float(rule.get("level",-1))
+                              except (TypeError,ValueError): severity=-1
+                              signature=str(rule.get("id",""))
+                              group=str(rule.get("groups",[]))
+                              entity=str((row.get("agent") or {}).get("id",""))
+                          else:
+                              severity=-1
+                              component=row.get("AnalysisComponent") or {}
+                              signature=str(component.get("AnalysisComponentIdentifier",component.get("AnalysisComponentType",""))) if isinstance(component,dict) else str(component)
+                              group=str(component.get("AnalysisComponentType","")) if isinstance(component,dict) else ""
+                              entity=""
+                          # Fixed hash buckets, not fitted to test vocabulary. Entity IDs
+                          # never enter model directly; only recurrence of same agent.
+                          sig=zlib.crc32(signature.encode())%8 if signature else -1
+                          grp=zlib.crc32(group.encode())%4 if group else -1
+                          ent=zlib.crc32(entity.encode()) if entity else -1
+                          raw[scenario].append((t,src,severity,sig,grp,ent))
+                          for field,ok in (("severity",severity>=0),("signature",sig>=0),("group",grp>=0),("entity",ent>=0)):
+                              audit_counts[(source,field)]+=int(ok)
+                  print("Read",name,flush=True)
+          raw={s:np.asarray(v,dtype=float) for s,v in raw.items()}
+          assert sum(len(v) for v in raw.values())==2655821
+          scenarios=sorted(raw)
+          pd.DataFrame([dict(source=s,field=f,present=n) for (s,f),n in audit_counts.items()]).to_csv("results/feature_coverage.csv",index=False)
+          # Full observed union span; no pre-horizon arrivals assumed.
+          spans={s:(float(v[:,0].min()),float(v[:,0].max())) for s,v in raw.items()}
+          conditions=[(0,0,0),(5,.1,0),(15,.3,0),(5,.1,30),(15,.3,60)]
+          policies=["count_immediate","semantic_immediate","semantic_tree_immediate","fixed_wait","v1_gate","v2_no_fresh","v2_no_urgency","v2_full"]
+          seeds=[42,123,456,789,2026]
+          deadlines=[5,15,30]
+          budgets=[.05,.1,.2,.5]
+          basecols=12
+          from sklearn.ensemble import HistGradientBoostingClassifier
+          timing=collections.Counter()
+          def replay(s,condition,seed):
+              d,l,o=condition
+              v=raw[s]; lo,hi=spans[s]
+              rng=np.random.default_rng(seed)
+              event=v[:,0]; src=v[:,1].astype(int)
+              # Synthetic delays measured from recorded alert timestamps.
+              delay=rng.exponential(d*60*np.where(src==1,2.,1.)) if d else np.zeros(len(v))
+              arrival=event+delay
+              keep=(rng.random(len(v))>=l)&(arrival<=hi)
+              if o:
+                  j=int(rng.integers(0,3))
+                  # A single source loses arrivals in one random outage per six-hour block.
+                  starts=np.arange(lo,hi,21600.)
+                  starts=starts+rng.uniform(0,21600-o*60,len(starts))
+                  ix=np.searchsorted(starts,arrival,side="right")-1
+                  keep &= ~((src==j)&(ix>=0)&(arrival<starts[np.maximum(ix,0)]+o*60))
+              meta=v[keep,2:]; arrival,delay,src=arrival[keep],delay[keep],src[keep]
+              order=np.argsort(arrival,kind="stable")
+              meta=meta[order]; arrival,delay,src=arrival[order],delay[order],src[order]
+              # Exact arrivals are replayed into a common 10-second decision clock.
+              # A clock tick is evaluated even if no new event arrives.
+              t=np.arange(np.ceil(lo/10)*10,hi,10,dtype=float)
+              # All simultaneous arrivals are processed together. No future features.
+              cols=[]; extras=[]; age_max=np.zeros(len(t)); unknown=np.zeros(len(t),bool)
+              for j in range(3):
+                  a=arrival[src==j]; ages=delay[src==j]
+                  right=np.searchsorted(a,t,side="right")
+                  for w in (60,300,900,1800):
+                      left=np.searchsorted(a,t-w,side="right")
+                      cols.append(np.log1p(right-left))
+                  left=np.searchsorted(a,t-300,side="right")
+                  n=right-left
+                  c=np.r_[0.,np.cumsum(ages)]
+                  mean=np.divide(c[right]-c[left],n,out=np.zeros(len(t)),where=n>0)
+                  extras.extend([np.log1p(mean/60),(n==0).astype(float)])
+                  age_max=np.maximum(age_max,mean/60); unknown|=n==0
+              semantic=[]
+              for j in range(3):
+                  a=arrival[src==j]; m=meta[src==j]
+                  right=np.searchsorted(a,t,side="right")
+                  left=np.searchsorted(a,t-300,side="right")
+                  def roll(values):
+                      c=np.r_[0.,np.cumsum(values,dtype=float)]
+                      return c[right]-c[left]
+                  valid=roll(m[:,0]>=0)
+                  semantic.extend([np.divide(roll(np.maximum(m[:,0],0)),valid,out=np.zeros(len(t)),where=valid>0),np.log1p(valid),np.log1p(roll(m[:,0]>=10))])
+                  for k in range(8): semantic.append(np.log1p(roll(m[:,1]==k)))
+                  for k in range(4): semantic.append(np.log1p(roll(m[:,2]==k)))
+                  # Recurrence is measured using previous arrived event from same agent.
+                  last={}; recurrence=np.zeros(len(a),dtype=float)
+                  for k,e in enumerate(m[:,3]):
+                      if e<0: continue
+                      if e in last and a[k]-last[e]<=300: recurrence[k]=1
+                      last[e]=a[k]
+                  semantic.append(np.log1p(roll(recurrence)))
+              f=np.column_stack(cols+extras+semantic).astype(np.float32)
+              y=np.zeros(len(t),dtype=np.int8)
+              for st in labels[labels.scenario==s].itertuples():
+                  y|=((t>=st.start)&(t<st.end)).astype(np.int8)
+              # Weight each training tick by elapsed time, capped at 60s, so dense bursts
+              # do not dominate merely because arrival frequency is high.
+              weight=np.clip(np.diff(np.r_[t,hi]),.001,60.)
+              return t,f,y,np.where(unknown,np.inf,age_max),weight,arrival
+          def decide(t,score,age,threshold,deadline,policy):
+              # Common candidate floor; one alert per contiguous candidate episode.
+              # All policies receive the same timer clock and risk-score stream.
+              if policy.endswith("immediate"):
+                  active=score>=threshold
+              else:
+                  active=score>=max(0.,threshold-.10)
+              changes=np.diff(np.r_[False,active,False].astype(np.int8))
+              starts=np.flatnonzero(changes==1); ends=np.flatnonzero(changes==-1)
+              out=[]
+              for a,b in zip(starts,ends):
+                  expiry=t[a]+deadline*60
+                  stop=min(b,int(np.searchsorted(t,expiry,side="right")))
+                  if policy.endswith("immediate"):
+                      out.append(a); continue
+                  if policy=="fixed_wait":
+                      k=int(np.searchsorted(t,t[a]+min(5,deadline)*60,side="left"))
+                      if k<stop and score[k]>=threshold: out.append(k)
+                      continue
+                  if policy=="v1_gate":
+                      high=score[a:stop]>=threshold+(1-threshold)*.25
+                      hit=np.flatnonzero(high|((age[a:stop]<=2)&(score[a:stop]>=threshold)))
+                  else:
+                      stale=np.clip(age[a:stop]/15,0,1)
+                      urgency=np.clip((t[a:stop]-t[a])/(deadline*60),0,1)
+                      alpha=0 if policy=="v2_no_fresh" else .10
+                      beta=0 if policy=="v2_no_urgency" else .10
+                      q=np.clip(threshold+alpha*stale-beta*urgency,0,1)
+                      hit=np.flatnonzero(score[a:stop]>=q)
+                  if hit.size: out.append(a+int(hit[0]))
+              return np.asarray(out,dtype=int)
+          raw_times_sorted={s:np.sort(v[:,0]) for s,v in raw.items()}
+          stage_map={s:labels[labels.scenario==s].reset_index(drop=True) for s in scenarios}
+          def metrics(s,t,y,idx,D):
+              emit=t[idx]
+              fp=int(np.sum(y[idx]==0))
+              lo,hi=spans[s]
+              intervals=sorted((max(lo,float(st.start)),min(hi,float(st.end))) for st in stage_map[s].itertuples() if st.end>lo and st.start<hi)
+              merged=[]
+              for a,b in intervals:
+                  if merged and a<=merged[-1][1]: merged[-1][1]=max(b,merged[-1][1])
+                  else: merged.append([a,b])
+              negative_hours=(hi-lo-sum(b-a for a,b in merged))/3600
+              assert negative_hours>0
+              hits=[]; coverage=0
+              for st in stage_map[s].itertuples():
+                  end=min(st.end,st.start+D*60)
+                  eligible=(t>=st.start)&(t<st.end)&(t<=end)
+                  coverage+=int(eligible.any())
+                  k=np.searchsorted(emit,st.start)
+                  if k<len(emit) and emit[k]<st.end and emit[k]<=end: hits.append((emit[k]-st.start)/60)
+              return dict(false_alerts=fp,negative_hours=negative_hours,total_stages=len(stage_map[s]),covered_stages=coverage,detected_stages=len(hits),sum_detection_delay=sum(hits),alerts=len(idx))
+          results=[]
+          diagnosis=[]
+          ranking=[]
+          from sklearn.metrics import roc_auc_score, average_precision_score
+          # One outer scenario held out; next scenario is validation. All regimes
+          # pooled in training/validation, so inference does not assume known regime.
+          for i,test in enumerate(scenarios):
+              val=scenarios[(i+1)%len(scenarios)]
+              tr=[s for s in scenarios if s not in (test,val)]
+              train=[]
+              for s in tr:
+                  for c in conditions:
+                      t,f,y,a,w,arrival=replay(s,c,314159)
+                      # Deterministic label-independent subsample for tractability.
+                      pick=np.arange(0,len(t),2)
+                      train.append((f[pick],y[pick],w[pick]))
+              X=np.concatenate([x[0] for x in train]); Y=np.concatenate([x[1] for x in train]); W=np.concatenate([x[2] for x in train])
+              del train
+              models={}
+              for kind,k in (("base",basecols),("semantic",X.shape[1]),("tree",X.shape[1])):
+                  clock=time.perf_counter()
+                  if kind=="tree":
+                      m=HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=15,random_state=42)
+                      m.fit(X[:,:k],Y,sample_weight=W)
+                  else:
+                      m=make_pipeline(StandardScaler(),LogisticRegression(max_iter=500,random_state=42))
+                      m.fit(X[:,:k],Y,logisticregression__sample_weight=W)
+                  timing["training_"+kind]+=time.perf_counter()-clock
+                  models[kind]=(m,k)
+              del X,Y,W
+              def scores(s,c,seed):
+                  t,f,y,a,w,arrival=replay(s,c,seed)
+                  return t,y,a,{kind:m.predict_proba(f[:,:k])[:,1] for kind,(m,k) in models.items()},arrival
+              validation=[scores(val,c,271828) for c in conditions]
+              thresholds={}
+              for policy in policies:
+                  kind="base" if policy=="count_immediate" else "tree" if policy=="semantic_tree_immediate" else "semantic"
+                  pool=np.concatenate([v[3][kind] for v in validation])
+                  candidates=np.unique(np.r_[np.quantile(pool,np.linspace(0,1,61)),1.2])
+                  for D in deadlines:
+                      options=[]
+                      for q in candidates:
+                          ms=[metrics(val,t,y,decide(t,sc[kind],a,q,D,policy),D) for t,y,a,sc,_ in validation]
+                          rate=sum(m["false_alerts"] for m in ms)/sum(m["negative_hours"] for m in ms)
+                          options.append((sum(m["detected_stages"] for m in ms),-sum(m["sum_detection_delay"] for m in ms),-rate,float(q)))
+                      for budget in budgets:
+                          best=max(x for x in options if -x[2]<=budget)
+                          thresholds[policy,D,budget]=(best[-1],-best[2])
+              del validation
+              for c in conditions:
+                  for seed in ([42] if c==(0,0,0) else seeds):
+                      t,y,a,sc,arrival=scores(test,c,seed)
+                      for kind,score in sc.items():
+                          ranking.append(dict(test=test,validation=val,delay_scale_min=c[0],loss=c[1],outage_min=c[2],seed=seed,model=kind,positive_ticks=int(y.sum()),total_ticks=len(y),auroc=roc_auc_score(y,score) if len(np.unique(y))==2 else None,auprc=average_precision_score(y,score) if y.sum() else None,positive_score_median=float(np.median(score[y==1])) if y.sum() else None,negative_score_median=float(np.median(score[y==0])) if (y==0).any() else None))
+                      for policy in policies:
+                          kind="base" if policy=="count_immediate" else "tree" if policy=="semantic_tree_immediate" else "semantic"
+                          for D in deadlines:
+                              for budget in budgets:
+                                  q,vr=thresholds[policy,D,budget]
+                                  idx=decide(t,sc[kind],a,q,D,policy)
+                                  m=metrics(test,t,y,idx,D)
+                                  emitted=t[idx]
+                                  for stage_id,st in enumerate(stage_map[test].itertuples()):
+                                      end=min(float(st.end),float(st.start)+D*60)
+                                      eligible=(t>=st.start)&(t<st.end)&(t<=end)
+                                      v=sc[kind][eligible]
+                                      upper=min(end,np.nextafter(float(st.end),-np.inf))
+                                      observed_raw=int(np.searchsorted(raw_times_sorted[test],upper,side="right")-np.searchsorted(raw_times_sorted[test],st.start,side="left"))
+                                      arrived=int(np.searchsorted(arrival,upper,side="right")-np.searchsorted(arrival,st.start,side="left"))
+                                      hit=bool(np.any((emitted>=st.start)&(emitted<st.end)&(emitted<=end)))
+                                      floor=q if policy.endswith("immediate") else max(0.,q-.10)
+                                      above=bool(np.any(v>=q))
+                                      candidate=bool(np.any(v>=floor))
+                                      reason="detected" if hit else "no_tick" if not len(v) else "no_arrival_in_interval" if not arrived else "below_candidate_floor" if not candidate else "below_base_threshold" if not above else "policy_or_episode_suppression"
+                                      diagnosis.append(dict(test=test,validation=val,delay_scale_min=c[0],loss=c[1],outage_min=c[2],seed=seed,policy=policy,deadline_min=D,budget=budget,stage_id=stage_id,stage_start=float(st.start),stage_end=float(st.end),recorded_alerts=observed_raw,arrived_alerts=arrived,eligible_ticks=len(v),max_score=float(v.max()) if len(v) else None,base_threshold=q,candidate_floor=floor,above_base=above,above_floor=candidate,detected=hit,reason=reason))
+                                  results.append(dict(test=test,validation=val,delay_scale_min=c[0],loss=c[1],outage_min=c[2],seed=seed,policy=policy,deadline_min=D,budget=budget,threshold=q,validation_rate=vr,**m))
+              pd.DataFrame(results).to_csv("results/event_folds.csv",index=False)
+              pd.DataFrame(diagnosis).to_csv("results/stage_diagnosis.csv.gz",index=False,compression="gzip")
+              pd.DataFrame(ranking).to_csv("results/classifier_ranking.csv",index=False)
+              print("Completed",test,flush=True)
+          dg=pd.DataFrame(diagnosis)
+          assert len(dg)==79*21*8*3*4
+          assert not dg.duplicated(["test","seed","delay_scale_min","loss","outage_min","policy","deadline_min","budget","stage_id"]).any()
+          keys_diag=["policy","deadline_min","budget","delay_scale_min","loss","outage_min"]
+          dg.groupby(keys_diag+["reason"]).size().rename("count").reset_index().to_csv("results/failure_summary.csv",index=False)
+          df=pd.DataFrame(results)
+          assert len(df)==16128
+          assert (df.validation_rate<=df.budget+1e-12).all()
+          assert int(dg.detected.sum())==int(df.detected_stages.sum())
+          keys=["policy","deadline_min","delay_scale_min","loss","outage_min","budget"]
+          sm=df.groupby(keys)[["false_alerts","negative_hours","total_stages","covered_stages","detected_stages","sum_detection_delay"]].sum()
+          sm["recall_all"]=sm.detected_stages/sm.total_stages
+          sm["coverage"]=sm.covered_stages/sm.total_stages
+          sm["far"]=sm.false_alerts/sm.negative_hours
+          sm["mean_latency"]=sm.sum_detection_delay/sm.detected_stages
+          sm.to_csv("results/event_summary.csv")
+          df["recall"]=df.detected_stages/df.total_stages
+          df["far"]=df.false_alerts/df.negative_hours
+          groups=keys[1:]
+          paired=df.groupby(groups+["test","policy"])[["recall","far"]].mean().unstack("policy")
+          rng=np.random.default_rng(2026)
+          out=[]
+          for key,g in paired.groupby(level=groups):
+              for comparator in policies[:-1]:
+                  for metric in ("recall","far"):
+                      delta=(g[(metric,"v2_full")]-g[(metric,comparator)]).to_numpy()
+                      boot=rng.choice(delta,(10000,len(delta)),replace=True).mean(axis=1)
+                      out.append(dict(zip(groups,key),comparator=comparator,metric=metric,n_scenarios=len(delta),mean_difference=delta.mean(),ci_low=np.quantile(boot,.025),ci_high=np.quantile(boot,.975)))
+          pd.DataFrame(out).to_csv("results/event_paired.csv",index=False)
+          pathlib.Path("results/timing.json").write_text(json.dumps(dict(timing),indent=2))
+          pathlib.Path("results/diagnosis_notes.json").write_text(json.dumps(dict(status="exploratory diagnostic",metrics="AUROC and AUPRC at periodic decision ticks with temporal interval labels; not attack attribution",failure_buckets="Descriptive priority ordering; no-arrival bucket does not exclude usable prior evidence; below-base does not exclude urgency-based emission; suppression bucket does not distinguish expiry or earlier episode emission",selection="Original v2 models and calibration unchanged; diagnostic results must not be presented as independent confirmation"),indent=2))
+          pathlib.Path("results/method.json").write_text(json.dumps(dict(status="Exploratory follow-up; same eight scenarios previously examined, not independent confirmation",sources="Wazuh non-Suricata-marked, AMiner, Wazuh Suricata-marked heuristic; not independently collected streams",decision="Exact recorded timestamp plus simulated delay, 10-second periodic decisions, exact simulated arrivals included causally",stage_recall="All 79 annotated intervals in denominator, hit during interval and by deadline; temporal association only",calibration="Pooled disruption regimes on validation only; test rates not necessarily matched",limitations="Synthetic disruptions, union span assumes observation between first and last alert, no causal attribution, no independent external dataset, no guarantee recall improves, descriptive bootstrap without multiplicity correction; fixed alpha and beta 0.10; semantic hash collisions; agent recurrence only, not cross-source entity linkage; v1 gate adapted to common clock and candidate floor, not exact original; no matched realized test FAR",conditions=conditions,seeds=seeds),indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dafac-failure-diagnosis
+          path: results/
+          retention-days: 14
