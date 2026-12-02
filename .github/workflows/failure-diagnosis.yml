@@ -34,15 +34,26 @@ jobs:
           from sklearn.linear_model import LogisticRegression
           from sklearn.preprocessing import StandardScaler
           from sklearn.pipeline import make_pipeline
-          record=json.load(urllib.request.urlopen("https://zenodo.org/api/records/8263181",timeout=60))
-          for f in record["files"]:
-              if f["key"] not in ("ait_ads.zip","labels.csv"): continue
-              p=pathlib.Path(f["key"])
-              urllib.request.urlretrieve(f["links"]["self"],p)
-              h=hashlib.md5()
-              with p.open("rb") as stream:
-                  for chunk in iter(lambda:stream.read(1048576),b""): h.update(chunk)
-              assert "md5:"+h.hexdigest()==f["checksum"]
+          # Pinned published files; avoid dependency on the record metadata API.
+          expected={"ait_ads.zip":"43db6b1f0996e0024befd617706c50e9","labels.csv":"60ff33796c77fd2136c4d1a4bc841bd9"}
+          for name,checksum in expected.items():
+              path=pathlib.Path(name)
+              for attempt in range(5):
+                  try:
+                      url="https://zenodo.org/records/8263181/files/"+name+"?download=1"
+                      req=urllib.request.Request(url,headers={"User-Agent":"DAFAC-research-reproduction/1.0"})
+                      h=hashlib.md5()
+                      with urllib.request.urlopen(req,timeout=120) as response,path.open("wb") as stream:
+                          for chunk in iter(lambda:response.read(1048576),b""):
+                              stream.write(chunk); h.update(chunk)
+                      if h.hexdigest()!=checksum: raise ValueError("Dataset checksum mismatch: "+name)
+                      print("Verified",name,flush=True)
+                      break
+                  except Exception as exc:
+                      path.unlink(missing_ok=True)
+                      print("Download attempt",attempt+1,name,type(exc).__name__,str(exc),flush=True)
+                      if attempt==4: raise
+                      time.sleep(10*2**attempt)
           labels=pd.read_csv("labels.csv")
           raw=collections.defaultdict(list)
           audit_counts=collections.Counter()
