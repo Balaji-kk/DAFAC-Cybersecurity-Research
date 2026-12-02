@@ -1,0 +1,47 @@
+name: SOC-MLD external compatibility audit
+on:
+  push:
+    paths:
+      - '.github/workflows/external-schema.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  external:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify archive and inspect schema
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import urllib.request, hashlib, zipfile, pathlib, json, csv, io
+          url="https://zenodo.org/records/23116148/files/SOC-MLD-v1.zip?download=1"
+          p=pathlib.Path("external.zip")
+          with urllib.request.urlopen(url,timeout=90) as r,p.open("wb") as w:
+              while True:
+                  chunk=r.read(1048576)
+                  if not chunk: break
+                  w.write(chunk)
+                  assert w.tell()<100_000_000
+          assert hashlib.md5(p.read_bytes()).hexdigest()=="764ca570a35753a90f6ac3046750c716"
+          inventory=[]
+          with zipfile.ZipFile(p) as z:
+              for i in z.infolist():
+                  row={"path":i.filename,"bytes":i.file_size}
+                  if i.filename.lower().endswith(".csv") and i.file_size:
+                      with z.open(i) as f:
+                          header=f.readline(65536).decode("utf-8-sig",errors="replace")
+                          row["header"]=next(csv.reader([header]))
+                  if i.filename.lower().endswith((".md",".txt")) and i.file_size<200000:
+                      with z.open(i) as f: row["documentation"]=f.read(200000).decode("utf-8",errors="replace")
+                  inventory.append(row)
+          pathlib.Path("results/external_inventory.json").write_text(json.dumps({"doi":"10.5281/zenodo.23116148","checksum_verified":True,"status":"schema audit only; no external model evaluation","inventory":inventory},indent=2))
+          print("Archive entries",len(inventory))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soc-mld-compatibility
+          path: results/
+          retention-days: 14
