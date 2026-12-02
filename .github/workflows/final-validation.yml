@@ -1,0 +1,59 @@
+name: DAFAC final validation audit
+on:
+  push:
+    paths:
+      - '.github/workflows/final-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dafac-event-replay
+          run-id: 46807420634
+          github-token: ${{ github.token }}
+          path: input
+      - run: python -m pip install pandas numpy
+      - name: Verify results and audit external candidate
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import json, pathlib, urllib.request, pandas as pd, numpy as np
+          df=pd.read_csv("input/event_folds.csv")
+          summary=pd.read_csv("input/event_summary.csv")
+          keys=["policy","deadline_min","delay_scale_min","loss","outage_min","budget"]
+          assert len(df)==10080 and len(summary)==300
+          assert not df.duplicated(keys+["test","seed"]).any()
+          assert (df.validation_rate<=df.budget+1e-12).all()
+          assert (df.detected_stages<=df.covered_stages).all() and (df.covered_stages<=df.total_stages).all()
+          sums=df.groupby(keys)[["detected_stages","total_stages","false_alerts","negative_hours"]].sum().reset_index()
+          q=summary.merge(sums,on=keys,suffixes=("_reported","_computed"),validate="one_to_one")
+          for col in ["detected_stages","total_stages","false_alerts","negative_hours"]:
+              assert np.allclose(q[col+"_reported"],q[col+"_computed"])
+          assert np.allclose(q.recall_all,q.detected_stages_computed/q.total_stages_computed)
+          assert np.allclose(q.far,q.false_alerts_computed/q.negative_hours_computed)
+          summary.to_csv("results/verified_event_summary.csv",index=False)
+          report={"internal_reproducibility_checks":"passed","external_validation":"not executed","candidate_record":23116148}
+          try:
+              req=urllib.request.Request("https://zenodo.org/api/records/23116148",headers={"User-Agent":"DAFAC-research-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=60) as f: record=json.load(f)
+              report["title"]=record["metadata"]["title"]
+              report["description"]=record["metadata"].get("description","")
+              report["files"]=[{"name":x["key"],"bytes":x["size"],"checksum":x.get("checksum")} for x in record.get("files",[])]
+              report["compatibility"]="requires verification of comparable timestamps, source semantics, independent stage onset/end labels and negative observation spans"
+          except Exception as e:
+              report["candidate_error"]=str(e)
+          pathlib.Path("results/validation_audit.json").write_text(json.dumps(report,indent=2))
+          print(report)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dafac-final-validation-audit
+          path: results/
+          retention-days: 14
