@@ -1,0 +1,112 @@
+name: AIT-ADS disruption sensitivity pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/disruptions.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ait-preprocess-audit
+          run-id: 46804400478
+          github-token: ${{ github.token }}
+          path: input
+      - run: python -m pip install numpy pandas scikit-learn xgboost
+      - name: Simulate delayed and missing telemetry
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import json, pathlib, numpy as np, pandas as pd
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.pipeline import make_pipeline
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.metrics import roc_auc_score, average_precision_score
+          from xgboost import XGBClassifier
+          audit=json.loads(pathlib.Path("input/preprocess_audit.json").read_text())
+          counts=pd.read_csv("input/minute_counts.csv")
+          raw={}
+          labels={}
+          for scenario,g in counts.groupby("scenario"):
+              bounds=[x for x in audit["files"] if x["scenario"]==scenario]
+              lo=max(int(x["min_timestamp"]//60)+1 for x in bounds)
+              hi=min(int(x["max_timestamp"]//60)-1 for x in bounds)
+              p=g.pivot_table(index="epoch_minute",columns="source",values="count",aggfunc="sum",fill_value=0).reindex(index=range(lo,hi+1),columns=["aminer","wazuh"],fill_value=0).fillna(0).astype(int)
+              raw[scenario]=p
+              t=(p.index.to_numpy()+1)*60
+              y=np.zeros(len(p),dtype=int)
+              for s in audit["stages"]:
+                  if s["scenario"]==scenario:
+                      y |= ((t>=float(s["start"])) & (t<float(s["end"]))).astype(int)
+              labels[scenario]=y[29:]
+          def features(p):
+              return pd.DataFrame({source+"_"+str(w):np.log1p(p[source].rolling(w,min_periods=1).sum()) for source in p for w in (1,5,15,30)}).iloc[29:]
+          def disrupt(p,delay,loss,seed):
+              rng=np.random.default_rng(seed)
+              output=np.zeros(p.shape,dtype=np.int64)
+              for j,source in enumerate(p):
+                  n=p[source].to_numpy()
+                  kept=rng.binomial(n,1-loss)
+                  if delay==0:
+                      output[:,j]=kept
+                      continue
+                  # Discretized exponential delay: each original minute's alerts
+                  # are allocated to later arrival minutes; the tail beyond the
+                  # observed horizon is discarded, never moved backwards.
+                  mean=delay*(1 if source=="wazuh" else 2)
+                  prob=-np.expm1(-1/mean)
+                  remaining=kept.copy()
+                  for k in range(min(len(n),int(np.ceil(12*mean))+1)):
+                      arrived=rng.binomial(remaining,prob)
+                      remaining-=arrived
+                      if k==0: output[:,j]+=arrived
+                      else: output[k:,j]+=arrived[:-k]
+                      if not remaining.any(): break
+              return pd.DataFrame(output,index=p.index,columns=p.columns)
+          scenarios=sorted(raw)
+          clean={s:features(raw[s]) for s in scenarios}
+          conditions=[(0,0)]+[(d,0) for d in (1,5,15,30,60)]+[(0,l) for l in (.05,.10,.20,.30)]+[(d,l) for d in (5,15,30) for l in (.10,.30)]
+          seeds=[42,123,456,789,2026]
+          results=[]
+          for i,test in enumerate(scenarios):
+              val=scenarios[(i+1)%len(scenarios)]
+              tr=[s for s in scenarios if s not in (test,val)]
+              X=pd.concat([clean[s] for s in tr])
+              y=np.concatenate([labels[s] for s in tr])
+              yt=labels[test]
+              models={"logistic":make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000,random_state=42)), "xgboost":XGBClassifier(n_estimators=150,max_depth=4,learning_rate=.05,n_jobs=2,random_state=42,eval_metric="logloss")}
+              thresholds={}
+              for name,m in models.items():
+                  m.fit(X,y)
+                  pv=m.predict_proba(clean[val])[:,1]
+                  neg=np.sort(pv[labels[val]==0])[::-1]
+                  budget=int(.1*len(neg)/60)
+                  thresholds[name]=float(np.nextafter(neg[min(budget,len(neg)-1)],np.inf))
+              for delay,loss in conditions:
+                  for seed in ([42] if (delay,loss)==(0,0) else seeds):
+                      p=disrupt(raw[test],delay,loss,seed)
+                      f=features(p)
+                      for name,m in models.items():
+                          score=m.predict_proba(f)[:,1]
+                          pred=score>=thresholds[name]
+                          fp=int(np.sum(pred & (yt==0)))
+                          tp=int(np.sum(pred & (yt==1)))
+                          results.append(dict(model=name,test=test,validation=val,delay_scale_min=delay,loss=loss,seed=seed,auroc=roc_auc_score(yt,score),average_precision=average_precision_score(yt,score),positive_minute_recall=tp/int(yt.sum()),false_positive_minutes_per_negative_hour=60*fp/int(np.sum(yt==0)),retained_arrivals=int(p.to_numpy().sum()),original_alerts=int(raw[test].to_numpy().sum())))
+              print("Completed scenario",test,flush=True)
+          df=pd.DataFrame(results)
+          df.to_csv("results/disruption_folds.csv",index=False)
+          df.groupby(["model","delay_scale_min","loss"])[["auroc","average_precision","positive_minute_recall","false_positive_minutes_per_negative_hour"]].agg(["mean","std"]).to_csv("results/disruption_summary.csv")
+          pathlib.Path("results/method.json").write_text(json.dumps(dict(description="Minute-binned disruption sensitivity pilot; models trained and calibrated on clean data only",conditions=conditions,seeds=seeds,delay="floor of exponential delay; AMiner scale twice Wazuh scale, a simulation assumption not measured latency; tail truncated at twelve scales",loss="Independent binomial thinning",limitations="No event-level replay, actual missingness signal, stage detection or DAFAC. Fixed clean thresholds do not guarantee matched test false-positive rates. No pre-horizon arrivals."),indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ait-disruption-pilot
+          path: results/
+          retention-days: 7
