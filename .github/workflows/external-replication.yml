@@ -24,14 +24,14 @@ jobs:
           p=pathlib.Path("external.zip")
           urllib.request.urlretrieve("https://zenodo.org/records/23116148/files/SOC-MLD-v1.zip?download=1",p)
           assert hashlib.md5(p.read_bytes()).hexdigest()=="764ca570a35753a90f6ac3046750c716"
-          def timestamp(v):
+          def timestamp(v, naive_zone="UTC"):
               try:
                   x=float(v)
                   if x>1e12: x/=1000
                   if 1e9<x<4e9: return x
               except (ValueError,TypeError): pass
               x=pd.Timestamp(v)
-              if x.tzinfo is None: x=x.tz_localize("UTC")
+              if x.tzinfo is None: x=x.tz_localize(naive_zone)
               return x.timestamp()
           events=[]
           examples={}
@@ -39,7 +39,7 @@ jobs:
           with zipfile.ZipFile(p) as z:
               def name(s): return next(n for n in z.namelist() if n.endswith("/"+s))
               labels=pd.read_csv(z.open(name("dataset_labels.csv")))
-              labels["epoch"]=labels.timestamp.map(timestamp)
+              labels["epoch"]=labels.timestamp.map(lambda v: timestamp(v, "Asia/Bangkok"))
               pathlib.Path("results/label_timestamp_examples.json").write_text(json.dumps({"first":labels.timestamp.head(3).astype(str).tolist(),"last":labels.timestamp.tail(3).astype(str).tolist()},indent=2))
               for filename in ("access.log","eve.json"):
                   good=bad=0
@@ -68,7 +68,7 @@ jobs:
                   stats[filename]={"parsed":good,"failed":bad}
           pathlib.Path("results/source_timestamp_examples.json").write_text(json.dumps(examples,indent=2))
           e=np.asarray(events,dtype=float)
-          report={"status":"schema parsed","counts":stats,"source_counts":{str(i):int(np.sum(e[:,1]==i)) for i in range(3)},"raw_labels":len(labels),"label_counts":labels.label.astype(str).value_counts().to_dict(),"timezone_assumption":"Naive timestamps interpreted as UTC; check against archive provenance."}
+          report={"status":"schema parsed","counts":stats,"source_counts":{str(i):int(np.sum(e[:,1]==i)) for i in range(3)},"raw_labels":len(labels),"label_counts":labels.label.astype(str).value_counts().to_dict(),"timezone_assumption":"Naive label timestamps interpreted as UTC+07:00, based on explicit +0700 raw timestamps and matching local clock range in diagnostic run 46810046696; inferred, not author-confirmed. Other naive timestamps remain UTC."}
           pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
           assert len(e) and all(x["parsed"]>0 and x["failed"]/(x["parsed"]+x["failed"])<.01 for x in stats.values())
           assert all(np.any(e[:,1]==i) for i in range(3))
@@ -80,7 +80,9 @@ jobs:
           pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
           print(json.dumps(report["timestamp_ranges"]),flush=True)
           if hi-lo<1200:
-              raise ValueError("Insufficient overlap; inspect timestamp ranges and provenance before applying any clock correction")
+              report["status"]="blocked: insufficient overlap after documented timezone hypothesis"
+              pathlib.Path("results/compatibility.json").write_text(json.dumps(report,indent=2))
+              raise ValueError(report["status"])
           bins=np.arange(lo,hi,120)
           lab=labels.copy()
           lab["bin"]=(lab.epoch//120)*120
