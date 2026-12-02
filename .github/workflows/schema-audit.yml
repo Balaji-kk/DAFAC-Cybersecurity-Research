@@ -1,0 +1,62 @@
+name: AIT-ADS schema audit
+on:
+  push:
+    paths:
+      - '.github/workflows/schema-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: python -m pip install ijson
+      - name: Verify and inspect data
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import urllib.request, json, hashlib, pathlib, zipfile, csv, collections, ijson
+          record = json.load(urllib.request.urlopen("https://zenodo.org/api/records/8263181", timeout=60))
+          for f in record["files"]:
+              if f["key"] not in ("ait_ads.zip", "labels.csv"): continue
+              p = pathlib.Path(f["key"])
+              urllib.request.urlretrieve(f["links"]["self"], p)
+              h = hashlib.md5()
+              with p.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1048576), b""): h.update(chunk)
+              assert "md5:"+h.hexdigest() == f["checksum"]
+          with open("labels.csv", encoding="utf-8-sig") as f:
+              labels = list(csv.reader(f))
+          report = {"label_header": labels[0], "label_rows": labels[1:], "sources": []}
+          with zipfile.ZipFile("ait_ads.zip") as z:
+              for name in z.namelist():
+                  if not name.endswith(".json"): continue
+                  with z.open(name) as f:
+                      prefix = f.read(4096).lstrip()
+                  fields = collections.Counter()
+                  n = 0
+                  examples = []
+                  with z.open(name) as f:
+                      if prefix.startswith(b"["):
+                          rows = ijson.items(f, "item")
+                      elif prefix.startswith(b"{"):
+                          rows = ijson.items(f, "", multiple_values=True)
+                      else:
+                          raise ValueError("Unexpected format: "+name)
+                      for row in rows:
+                          if not isinstance(row, dict): raise ValueError("Expected object: "+name)
+                          n += 1
+                          fields.update(row.keys())
+                          if len(examples)<2:
+                              examples.append(row)
+                  report["sources"].append({"file":name,"records":n,"fields":dict(fields),"examples":examples})
+                  print(name, n, flush=True)
+          pathlib.Path("results/schema.json").write_text(json.dumps(report,indent=2,default=str))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ait-schema-audit
+          path: results/
+          retention-days: 7
