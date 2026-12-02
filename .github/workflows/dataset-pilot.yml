@@ -1,0 +1,48 @@
+name: AIT-ADS dataset pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/dataset-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download and audit official dataset
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import urllib.request, json, hashlib, pathlib, zipfile
+          record = json.load(urllib.request.urlopen("https://zenodo.org/api/records/8263181", timeout=60))
+          inventory = []
+          for f in record["files"]:
+              name = pathlib.Path(f["key"]).name
+              entry = {"name": name, "bytes": f["size"], "checksum": f.get("checksum")}
+              if name.lower().endswith(".zip") and f["size"] <= 500_000_000:
+                  path = pathlib.Path("/tmp") / name
+                  urllib.request.urlretrieve(f["links"]["self"], path)
+                  algorithm, expected = f["checksum"].split(":", 1)
+                  h = hashlib.new(algorithm)
+                  with path.open("rb") as stream:
+                      for chunk in iter(lambda: stream.read(1048576), b""):
+                          h.update(chunk)
+                  assert h.hexdigest() == expected, "Checksum mismatch"
+                  with zipfile.ZipFile(path) as z:
+                      entry["archive_inventory"] = [{"name": i.filename, "bytes": i.file_size} for i in z.infolist()]
+                  entry["verified"] = True
+                  path.unlink()
+              inventory.append(entry)
+          report = {"record": 8263181, "title": record["metadata"]["title"], "files": inventory}
+          pathlib.Path("results/audit.json").write_text(json.dumps(report, indent=2))
+          assert any(f.get("verified") for f in inventory), "No eligible ZIP verified"
+          print(json.dumps([{k:v for k,v in f.items() if k!="archive_inventory"} for f in inventory], indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ait-dataset-audit
+          path: results/
+          retention-days: 7
