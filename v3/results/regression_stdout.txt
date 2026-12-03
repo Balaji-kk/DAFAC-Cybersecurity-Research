@@ -1,0 +1,42 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.11, pytest-8.4.2, pluggy-1.7.0 -- /Users/kkbalaji/dafac-research-v3/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/kkbalaji/dafac-research-v3
+collecting ... collected 34 items
+
+tests/test_core.py::ReplayTests::test_labels_rejected PASSED             [  2%]
+tests/test_core.py::ReplayTests::test_loss_one PASSED                    [  5%]
+tests/test_core.py::ReplayTests::test_means_in_seconds_and_order PASSED  [  8%]
+tests/test_core.py::ReplayTests::test_outage PASSED                      [ 11%]
+tests/test_core.py::ReplayTests::test_seed_identical PASSED              [ 14%]
+tests/test_core.py::ReplayTests::test_zero_disruption PASSED             [ 17%]
+tests/test_core.py::EngineTests::test_causality PASSED                   [ 20%]
+tests/test_core.py::EngineTests::test_cooldown PASSED                    [ 23%]
+tests/test_core.py::EngineTests::test_delay_beyond_deadline PASSED       [ 26%]
+tests/test_core.py::EngineTests::test_empty_history_and_empty_stream PASSED [ 29%]
+tests/test_core.py::EngineTests::test_no_forced_positive_at_timeout PASSED [ 32%]
+tests/test_core.py::EngineTests::test_timer_without_arrivals_and_tie_rule PASSED [ 35%]
+tests/test_core.py::EngineTests::test_undetected_stage_not_counted_at_infinite_deadline PASSED [ 38%]
+tests/test_v2.py::Kernels::test_range_distinct_and_max PASSED            [ 41%]
+tests/test_v2.py::HistoryWindows::test_brute_force_history_and_evidence PASSED [ 44%]
+tests/test_v2.py::HistoryWindows::test_exact_window_expiry_and_boundaries PASSED [ 47%]
+tests/test_v2.py::HistoryWindows::test_no_future_evidence PASSED         [ 50%]
+tests/test_v2.py::Lifecycle::test_entities_independent PASSED            [ 52%]
+tests/test_v2.py::Lifecycle::test_fast_equals_reference PASSED           [ 55%]
+tests/test_v2.py::Lifecycle::test_negative_then_positive_within_cooldown_is_evaluated PASSED [ 58%]
+tests/test_v2.py::Lifecycle::test_positive_suppresses_until_exact_expiry PASSED [ 61%]
+tests/test_v2.py::Lifecycle::test_threshold_changes_trajectory PASSED    [ 64%]
+tests/test_v2.py::Deadline::test_exact_deadline_and_bounds PASSED        [ 67%]
+tests/test_v2.py::Deadline::test_v1_tick_overshoot_reproduced PASSED     [ 70%]
+tests/test_v2.py::LegacyParity::test_v2_legacy_modes_match_v1_engine PASSED [ 73%]
+tests/test_v3.py::V2Parity::test_min_wait_zero_reproduces_v2_evidence PASSED [ 76%]
+tests/test_v3.py::FastVsReference::test_randomized PASSED                [ 79%]
+tests/test_v3.py::MinWindow::test_immediate_high_release_and_window_arrival_included PASSED [ 82%]
+tests/test_v3.py::MinWindow::test_invalid_window PASSED                  [ 85%]
+tests/test_v3.py::MinWindow::test_low_score_and_no_missing_source_still_waits PASSED [ 88%]
+tests/test_v3.py::MinWindow::test_never_emit PASSED                      [ 91%]
+tests/test_v3.py::MinWindow::test_never_waits_past_end_and_horizon PASSED [ 94%]
+tests/test_v3.py::MinWindow::test_waited_flag_uses_decision_time PASSED  [ 97%]
+tests/test_v3.py::NovelAudit::test_skip_counts PASSED                    [100%]
+
+============================= 34 passed in 18.54s ==============================
